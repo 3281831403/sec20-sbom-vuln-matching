@@ -1,8 +1,14 @@
-"""SBOM advisory matcher (current build).
+"""SBOM advisory matcher.
 
 Every advisory seen during training gets a row holding the lowest and the
-highest version that were observed to match, written as full-width numbers.  A
-query matches when its version falls inside that remembered span.
+highest version that were observed to match.  A query matches when its
+version falls inside that remembered span.
+
+Rows are stored positionally: the row at index ``i`` describes advisory
+``i``, so the advisory id itself costs nothing on the wire.  Each row is
+two unsigned 16-bit bounds (versions stay well under 65536), four bytes
+per advisory.  Advisories without any positive sample are encoded as the
+empty span ``(1, 0)``, which no version can satisfy.
 """
 
 from __future__ import annotations
@@ -10,17 +16,23 @@ from __future__ import annotations
 import struct
 
 _MAGIC = b"SB0"
-_RECORD = "<HII"
+_RECORD = "<HH"
+_EMPTY = (1, 0)
 
 
 def fit(samples):
     if not samples:
         raise ValueError("samples are required")
     spans = {}
+    top = -1
     for item in samples:
+        advisory = int(item["advisory"])
+        if advisory < 0:
+            continue
+        if advisory > top:
+            top = advisory
         if not int(item["label"]):
             continue
-        advisory = int(item["advisory"])
         version = int(item["version"])
         cell = spans.get(advisory)
         if cell is None:
@@ -30,27 +42,31 @@ def fit(samples):
                 cell[0] = version
             if version > cell[1]:
                 cell[1] = version
-    rows = [(advisory, spans[advisory][0], spans[advisory][1]) for advisory in sorted(spans)]
+    rows = []
+    for advisory in range(top + 1):
+        cell = spans.get(advisory)
+        rows.append((cell[0], cell[1]) if cell is not None else _EMPTY)
     return {"rows": rows}
 
 
 def score(model, queries):
-    spans = {row[0]: (row[1], row[2]) for row in model["rows"]}
+    rows = model["rows"]
     out = []
     for query in queries:
-        span = spans.get(int(query["advisory"]))
-        if span is None:
+        advisory = int(query["advisory"])
+        if 0 <= advisory < len(rows):
+            low, high = rows[advisory]
+            version = int(query["version"])
+            out.append(1 if low <= version <= high else 0)
+        else:
             out.append(0)
-            continue
-        version = int(query["version"])
-        out.append(1 if span[0] <= version <= span[1] else 0)
     return out
 
 
 def serialize(model):
     body = bytearray()
-    for advisory, low, high in model["rows"]:
-        body.extend(struct.pack(_RECORD, advisory & 0xFFFF, low & 0xFFFFFFFF, high & 0xFFFFFFFF))
+    for low, high in model["rows"]:
+        body.extend(struct.pack(_RECORD, low & 0xFFFF, high & 0xFFFF))
     return _MAGIC + struct.pack("<I", len(model["rows"])) + bytes(body)
 
 
